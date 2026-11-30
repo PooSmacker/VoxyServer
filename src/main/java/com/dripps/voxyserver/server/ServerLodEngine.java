@@ -209,6 +209,9 @@ public class ServerLodEngine extends VoxyInstance {
     }
 
     @Override
+    public void cleanIdle() {}
+
+    @Override
     public void shutdown() {
         super.shutdown();
     }

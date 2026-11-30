@@ -256,7 +256,7 @@ public class WorldImportCoordinator {
                         sendSuccess(request.source, msg);
                     });
                 },
-                total -> request.server.execute(() -> this.onImportFinished(runId, active, request, importer.isSuccessful(), total))
+                total -> request.server.execute(() -> this.onImportFinished(runId, active, request, importer.isCompleted(), total))
         );
     }
 
@@ -271,12 +271,17 @@ public class WorldImportCoordinator {
 
         if (completed && !cancelled) {
             this.streamingService.clearDimensionForReadyPlayers(request.level);
-            String msg = "finished import for "
+            boolean warnings = active.importer.hasWarnings();
+            String msg = "finished import" + (warnings ? " with warnings" : "") + " for "
                     + request.dimensionId
                     + " with "
                     + totalChunks
                     + " chunks; " + active.importer.summary();
-            sendSuccess(request.source, msg);
+            if (warnings) {
+                sendFailure(request.source, msg);
+            } else {
+                sendSuccess(request.source, msg);
+            }
             this.startNext(runId);
             return;
         }

@@ -7,9 +7,11 @@ import me.cortex.voxy.common.voxelization.WorldVoxilizedSectionMipper;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldUpdater;
 import me.cortex.voxy.commonImpl.importers.IDataImporter;
+import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtOps;
+import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
@@ -28,10 +30,14 @@ final class ResumableWorldImporter {
     private final RegionImportCheckpoint checkpoints;
     private final boolean force;
     private final PalettedContainerFactory palettes;
+    private final ChunkMap chunkStorage;
+    private final CompoundTag dataFixContext;
+    private final int dataVersion;
     private volatile boolean cancelled;
-    private volatile boolean successful;
+    private volatile boolean completed;
     private volatile Thread worker;
     private volatile int skippedRegions;
+    private volatile int emptyRegions;
     private volatile int completedRegions;
     private volatile int totalRegions;
     private volatile int changedRegions;
@@ -46,6 +52,10 @@ final class ResumableWorldImporter {
         this.checkpoints = new RegionImportCheckpoint(checkpointPath);
         this.force = force;
         this.palettes = PalettedContainerFactory.create(level.registryAccess());
+        this.chunkStorage = level.getChunkSource().chunkMap;
+        this.dataFixContext = ChunkMap.getChunkDataFixContextTag(level.dimension(),
+                level.getChunkSource().getGenerator().getTypeNameForDataFixer());
+        this.dataVersion = SharedConstants.getCurrentVersion().dataVersion().version();
     }
 
     synchronized void runImport(IDataImporter.IUpdateCallback update, IDataImporter.ICompletionCallback completion) {
@@ -54,7 +64,7 @@ final class ResumableWorldImporter {
         worker = new Thread(() -> {
             try {
                 run(update);
-                successful = !cancelled && changedRegions == 0 && failedRegions == 0;
+                completed = !cancelled;
             } catch (CancellationException ignored) {
             } catch (Exception e) {
                 failure = e.getMessage();
@@ -92,7 +102,18 @@ final class ResumableWorldImporter {
             storage.beginImport();
             try {
                 try {
-                    dependencies.put(region.getFileName().toString(), RegionImportCheckpoint.Fingerprint.read(region));
+                    var fingerprint = RegionImportCheckpoint.Fingerprint.read(region);
+                    dependencies.put(region.getFileName().toString(), fingerprint);
+                    if (fingerprint.size() < 8192) {
+                        if (fingerprint.size() == 0) {
+                            emptyRegions++;
+                        } else {
+                            failedRegions++;
+                            Voxyserver.LOGGER.warn("region header was {} bytes skipping it: {}",
+                                    fingerprint.size(), region);
+                        }
+                        continue;
+                    }
                     importRegion(region, dependencies, update, storage);
                 } catch (CancellationException e) {
                     throw e;
@@ -169,6 +190,7 @@ final class ResumableWorldImporter {
     }
 
     private boolean importChunk(CompoundTag chunk, int x, int z, ImportSectionStorage storage) throws IOException {
+        chunk = chunkStorage.upgradeChunkTag(chunk, -1, dataFixContext, dataVersion);
         String statusName = chunk.getStringOr("Status", "");
         var status = ChunkStatus.byName(statusName);
         if (status == null) throw new IOException("Missing or unknown chunk status at " + x + ", " + z);
@@ -228,10 +250,12 @@ final class ResumableWorldImporter {
         if (interrupted) Thread.currentThread().interrupt();
     }
 
-    boolean isSuccessful() { return successful; }
+    boolean isCompleted() { return completed; }
+
+    boolean hasWarnings() { return changedRegions != 0 || failedRegions != 0; }
 
     String summary() {
-        return completedRegions + " imported, " + skippedRegions + " skipped, " + changedRegions
+        return completedRegions + " imported, " + skippedRegions + " skipped, " + emptyRegions + " empty, " + changedRegions
                 + " changed during import, " + failedRegions + " failed / " + totalRegions + " regions"
                 + (failure == null ? "" : "; error: " + failure);
     }
